@@ -12,7 +12,7 @@ def parse_config_file(filepath):
     # ==========================================================
     """
     if not os.path.exists(filepath):
-        return []
+        raise FileNotFoundError("Arquivo de firmware não encontrado: {}".format(filepath))
 
     with open(filepath, 'r', encoding='utf-8') as f:
         lines = f.readlines()

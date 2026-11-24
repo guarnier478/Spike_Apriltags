@@ -41,6 +41,7 @@ TAG_REAL_SIZE_CM = 5.8
 # ==========================================================
 
 # --- Inicialização da câmera ---
+TAGS_MISSAO = [3, 4, 5, 0]
 sensor.reset()
 sensor.set_pixformat(sensor.GRAYSCALE)
 sensor.set_framesize(sensor.QVGA)
@@ -51,19 +52,34 @@ sensor.set_auto_whitebal(False)
 # --- Parâmetros óticos ---
 f_x, f_y = 250, 250
 c_x, c_y = 160, 120
+FOCAL_PX = 250
 
 # --- LPF2 setup ---
 modes = [LPF2.mode('int32', type=LPF2.DATA32)]  # transmissão numérica
-lpf2 = LPF2.LPF2(3, 'P4', 'P5', modes, LPF2.SPIKE_Ultrasonic, timer=4, freq=5)
-lpf2.initialize()
+lpf2 = None
+
+def initialize_lpf2():
+    global lpf2
+    try:
+        if lpf2 is None:
+            lpf2 = LPF2.LPF2(
+                3, 'P4', 'P5', modes,
+                LPF2.SPIKE_Ultrasonic, timer=4, freq=5
+            )
+        lpf2.initialize()
+        print("LPF2 inicializado.")
+        return True
+    except Exception as exc:
+        print("Falha ao inicializar LPF2:", exc)
+        lpf2 = None
+        return False
+
+initialize_lpf2()
 
 # --- Configuração das tags ---
 TAG_FAMILY = image.TAG36H11
 
-VALID_IDS = [TAG_ALVO]
-
 NO_TAG_VALUE = 9999999
-DEBUG_FPS = True
 
 # --- AMCL-like ---
 yaw_deg_smooth = 0.0
@@ -112,6 +128,25 @@ def digit_from_deg(yaw_deg):
     y = 5 + (yaw_deg * (5.0 / 45.0))
     return max(0, min(9, int(round(y))))
 
+def select_target_tag(tags, tag_alvo, tags_missao):
+    for tag in tags:
+        if abs(tag.id) == tag_alvo:
+            rect = getattr(tag, "rect", None)
+            if rect and len(rect) >= 4 and rect[2] > 1:
+                return tag
+
+    for accepted_id in tags_missao:
+        for tag in tags:
+            rect = getattr(tag, "rect", None)
+            if (
+                abs(tag.id) == accepted_id
+                and rect
+                and len(rect) >= 4
+                and rect[2] > 1
+            ):
+                return tag
+    return None
+
 # ----------------------------------------------------------
 # Loop principal
 # ----------------------------------------------------------
@@ -122,25 +157,20 @@ while True:
         img = sensor.snapshot()
         tags = img.find_apriltags(fx=f_x, fy=f_y, cx=c_x, cy=c_y, families=TAG_FAMILY)
 
-        # 1. Primeiro, vamos tentar encontrar a tag que é o seu TAG_ALVO atual
-        target_tag_obj = None
-        for tag in tags:
-            if abs(tag.id) == TAG_ALVO:
-                target_tag_obj = tag
-                break # Encontrou o alvo principal! Pode parar de procurar na lista.
+        tag_found = False
+        payload_int = NO_TAG_VALUE
 
-        # 2. Se encontrou a tag alvo, processa ela. Se não, o robô vai ignorar as outras.
-        if target_tag_obj is not len(tags) and target_tag_obj is not None:
-            tag = target_tag_obj
-            rect = tag.rect
-            
+        target_tag_obj = select_target_tag(tags, TAG_ALVO, TAGS_MISSAO)
+
+        if target_tag_obj is not None:
+            rect = target_tag_obj.rect
             if rect and len(rect) >= 4:
-                tag_found = True
-                cx = int(tag.cx)
-                cx = max(0, min(320, cx))
-
                 w = rect[2]
                 if w > 1:
+                    tag_found = True
+                    cx = int(target_tag_obj.cx)
+                    cx = max(0, min(320, cx))
+
                     # --- Distância estimada (cm) ---
                     z_cm = int(DIST_K / w)
                     z_cm = max(0, min(99, z_cm))
@@ -156,32 +186,36 @@ while True:
                     x_99 = max(0, min(99, x_99))
 
                     # --- Montagem do payload fixo ---
-                    payload_str = "%02d%02d%02d%d" % (abs(tag.id), x_99, z_cm, Y_amcl)
+                    payload_str = "%02d%02d%02d%d" % (
+                        abs(target_tag_obj.id), x_99, z_cm, Y_amcl
+                    )
                     payload_str = ("0000000" + payload_str)[-7:]
                     payload_int = int(payload_str)
 
                     # --- Print de Debug ---
                     now = time.ticks_ms()
                     if time.ticks_diff(now, last_print_time) > 300:
-                        print("FPS:{:.1f} | ID:{} TARGET! | X:{} | Dist:{}cm".format(fps, tag.id, x_99, z_cm))
+                        print("FPS:{:.1f} | ID:{} TARGET! | X:{} | Dist:{}cm".format(
+                            fps, target_tag_obj.id, x_99, z_cm
+                        ))
                         last_print_time = now
 
-            break  # processa apenas a primeira tag válida
-
-        # --- Nenhuma tag detectada ---
         if not tag_found:
-            payload_int = NO_TAG_VALUE
             print("FPS:{:.1f} | Nenhuma tag detectada".format(fps))
 
         # --- Envio ao hub como Int32 ---
         try:
-            if lpf2.connected:
+            if lpf2 is not None and hasattr(lpf2, "connected") and lpf2.connected:
                 lpf2.load_payload('Int32', payload_int)
             else:
-                lpf2.sendTimer.callback(None)
-                lpf2.initialize()
-        except Exception:
-            pass
+                send_timer = getattr(lpf2, "sendTimer", None) if lpf2 is not None else None
+                callback = getattr(send_timer, "callback", None) if send_timer is not None else None
+                if callback is not None:
+                    callback(None)
+                initialize_lpf2()
+        except Exception as exc:
+            print("Falha no envio LPF2:", exc)
+            initialize_lpf2()
 
         time.sleep_ms(100)
 

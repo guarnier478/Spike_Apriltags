@@ -3,7 +3,6 @@
 # ----------------------------------------------------------
 
 from hub import port
-import random
 from time import sleep
 import time
 import hub
@@ -30,16 +29,6 @@ LISTA_DE_RECENTER = [5]
 # Escolha qual tag o robô deve buscar ativamente na etapa de recentralização.
 # Opção 4: À esquerda (Giro Horário) | Opção 5: À direita (Giro Anti-Horário).
 
-DIST_STOP = 12
-# @label: Distância final
-# @group: Navegação
-# @type: integer
-# @unit: cm
-# @min: 5
-# @max: 40
-# @description:
-# Distância em centímetros onde o robô encerra o APPROACH padrão.
-
 CENTER_TOLERANCE = 3
 # @label: Tolerância central
 # @group: Navegação
@@ -50,6 +39,33 @@ CENTER_TOLERANCE = 3
 # Tolerância de desvio no eixo X para considerar o robô centralizado.
 
 # ==========================================================
+
+# Constantes recuperadas da implementação histórica compatível
+PWM_TAPAO = 60
+DUR_TAPAO = 50
+PWM_TAPINHA = 60
+DUR_TAPINHA = 20
+TAPAO_TIMEOUT_MS = 30000
+INTERVALO_TAPAO = 0.8
+INTERVALO_TAPINHA = 0.50
+CENTER_X = 50
+NO_TAG_TIMEOUT = 1.0
+DIST_SLOW_THRESHOLD = 25
+FWD_PWM_SLOW = 40
+ARC_PWM_SLOW = 40
+FWD_PWM_FAST = 60
+ARC_PWM_FAST = 50
+DEADBAND_X = 4
+TAP_INTERVAL = 0.25
+TAP_TIME = 0.10
+DIST_STOP_MAIN = 12
+DIST_STOP_RECENTER = 45
+DIST_STOP_RETURN = 12
+
+# Parametros recuperados do alinhamento pelo IMU
+PWM = 40
+TAP = 0.04
+TOL = 5
 
 # Identificadores estritos para o Executor de Missão (FSM)
 OBJECTIVE_MAIN = "MAIN_TARGET"
@@ -106,7 +122,8 @@ def read_openmv_payload():
     try:
         data = openmv.get()
         return data[0] if data else NO_TAG_VALUE
-    except:
+    except Exception as exc:
+        print("Falha ao ler payload da OpenMV:", exc)
         return NO_TAG_VALUE
 
 # ============================================================
@@ -179,17 +196,33 @@ def tapinha_yaw_direita():
 
 def retorna_yaw(yaw_ref):
     print("Retornando ao yaw inicial...")
-
+    previous_yaw = get_yaw()
+    accumulated_turn = 0.0
     while True:
         yaw = get_yaw()
         print("Yaw:", yaw, " Alvo:", yaw_ref)
 
-        if abs(yaw - yaw_ref) <= TOL:
+        delta = (yaw - previous_yaw + 180.0) % 360.0 - 180.0
+        accumulated_turn += delta
+        previous_yaw = yaw
+
+        error = (yaw_ref - yaw + 180.0) % 360.0 - 180.0
+        if abs(error) <= TOL:
             stop_motors()
             print("Heading restaurado.")
-            return
+            return True
 
-        if yaw > yaw_ref:
+        if abs(delta) == 0.0:
+            stop_motors()
+            print("Falha no alinhamento IMU: sensor congelado.")
+            return False
+
+        if abs(accumulated_turn) >= 360.0:
+            stop_motors()
+            print("Falha no alinhamento IMU: revolução completa sem convergência.")
+            return False
+
+        if error > 0:
             tapinha_yaw_esquerda()
         else:
             tapinha_yaw_direita()
@@ -249,7 +282,7 @@ def transition_to_recenter(yaw_zero, yaw_recenter):
     else:
         giro_90_antihorario()
 
-    algorithm_align_imu(yaw_recenter)
+    return algorithm_align_imu(yaw_recenter)
 
 
 def transition_to_return(yaw_return):
@@ -258,20 +291,18 @@ def transition_to_return(yaw_return):
 
     giro_180()
 
-    algorithm_align_imu(yaw_return)
+    return algorithm_align_imu(yaw_return)
 
 def state_transition_recenter(yaw_zero, yaw_recenter):
 
     print("=== STATE_TRANSITION_RECENTER ===")
-
-    transition_to_recenter(yaw_zero, yaw_recenter)
+    return transition_to_recenter(yaw_zero, yaw_recenter)
 
 
 def state_transition_return(yaw_return):
 
     print("=== STATE_TRANSITION_RETURN ===")
-
-    transition_to_return(yaw_return)
+    return transition_to_return(yaw_return)
 
 # ============================================================
 #
@@ -290,11 +321,6 @@ def parse_intervalos(s):
                 resultado.extend(range(ini, fim + 1))
         else:
             resultado.append(int(parte))
-
-    final = []
-    for v in resultado:
-        if v not in final:
-            final.append(v)
 
     final = []
     for v in resultado:
@@ -382,7 +408,7 @@ def algorithm_center(tag_id):
         return True
 
 
-def algorithm_approach(target_tag):
+def algorithm_approach(target_tag, dist_stop):
     last_seen = time.time()
     last_direction = 0
     last_tap = time.time()
@@ -391,23 +417,35 @@ def algorithm_approach(target_tag):
         raw = read_openmv_payload()
 
         if raw == NO_TAG_VALUE:
+            stop_motors()
             if time.time() - last_seen > NO_TAG_TIMEOUT:
-                stop_motors()
+                print("Falha no APPROACH: perda persistente da tag.")
+                return False
             sleep(0.05)
             continue
 
-        last_seen = time.time()
         decoded = decode_payload_int(raw)
         if not decoded:
+            stop_motors()
+            print("Payload inválido recebido.")
+            if time.time() - last_seen > NO_TAG_TIMEOUT:
+                print("Falha no APPROACH: payload inválido persistente.")
+                return False
             sleep(0.05)
             continue
 
         tag_id, x_99, dist_cm, yaw_geom = decoded
         if tag_id != target_tag:
+            stop_motors()
+            if time.time() - last_seen > NO_TAG_TIMEOUT:
+                print("Falha no APPROACH: ID inesperado persistente.")
+                return False
             sleep(0.05)
             continue
 
-        if dist_cm <= DIST_STOP:
+        last_seen = time.time()
+
+        if dist_cm <= dist_stop:
             stop_motors()
             print("TAG {} alcançada.".format(tag_id))
             sleep(0.5)
@@ -431,8 +469,8 @@ def algorithm_approach(target_tag):
                 sleep(0.06)
                 try:
                     _ = openmv.get()
-                except:
-                    pass
+                except Exception as exc:
+                    print("Falha ao limpar payload da OpenMV:", exc)
 
             motorE.pwm(-curr_fwd)
             motorF.pwm(+curr_fwd)
@@ -463,7 +501,7 @@ def algorithm_approach(target_tag):
 
 
 def algorithm_align_imu(yaw_target):
-    retorna_yaw(yaw_target)
+    return retorna_yaw(yaw_target)
 
 # ============================================================
 # Estados da FSM
@@ -477,17 +515,15 @@ def state_center(tag_id):
     return algorithm_center(tag_id)
 
 
-def state_approach(tag_id):
-    return algorithm_approach(tag_id)
+def state_approach(tag_id, dist_stop):
+    return algorithm_approach(tag_id, dist_stop)
 
 
 def state_align_imu(yaw_target):
     print("=== ALIGN_IMU ===")
-    algorithm_align_imu(yaw_target)
+    return algorithm_align_imu(yaw_target)
 
 def execute_mission_plan(yaw_ref):
-
-    global DIST_STOP
 
     yaw_zero = yaw_ref
 
@@ -519,20 +555,24 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
-    DIST_STOP = 12
-
     tag = state_scan(LISTA_DE_TAGS)
     if tag is None:
         print("Falha ao localizar a tag principal.")
-        return
+        stop_motors()
+        return False
 
     if not state_center(tag):
-        return
+        stop_motors()
+        return False
 
-    if not state_approach(tag):
-        return
+    if not state_approach(tag, DIST_STOP_MAIN):
+        stop_motors()
+        return False
 
-    state_align_imu(yaw_zero)
+    if not state_align_imu(yaw_zero):
+        stop_motors()
+        print("Falha no alinhamento IMU da etapa principal.")
+        return False
 
     # -------------------------------------------------------
     # STATE_TRANSITION_RECENTER
@@ -542,7 +582,10 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
-    state_transition_recenter(yaw_zero, yaw_recenter)
+    if not state_transition_recenter(yaw_zero, yaw_recenter):
+        stop_motors()
+        print("Falha no alinhamento IMU da transição para recentralização.")
+        return False
 
     # =======================================================
     # STATE_RECENTER
@@ -552,20 +595,24 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
-    DIST_STOP = 45
-
     tag = state_scan(LISTA_DE_RECENTER)
     if tag is None:
         print("Falha ao localizar a tag de recentralização.")
-        return
+        stop_motors()
+        return False
 
     if not state_center(tag):
-        return
+        stop_motors()
+        return False
 
-    if not state_approach(tag):
-        return
+    if not state_approach(tag, DIST_STOP_RECENTER):
+        stop_motors()
+        return False
 
-    state_align_imu(yaw_recenter)
+    if not state_align_imu(yaw_recenter):
+        stop_motors()
+        print("Falha no alinhamento IMU da etapa de recentralização.")
+        return False
 
     # -------------------------------------------------------
     # STATE_TRANSITION_RETURN
@@ -575,7 +622,10 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
-    state_transition_return(yaw_return)
+    if not state_transition_return(yaw_return):
+        stop_motors()
+        print("Falha no alinhamento IMU da transição para retorno.")
+        return False
 
     # =======================================================
     # STATE_RETURN
@@ -585,20 +635,24 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
-    DIST_STOP = 12
-
     tag = state_scan([0])
     if tag is None:
         print("Falha ao localizar a Tag 0.")
-        return
+        stop_motors()
+        return False
 
     if not state_center(tag):
-        return
+        stop_motors()
+        return False
 
-    if not state_approach(tag):
-        return
+    if not state_approach(tag, DIST_STOP_RETURN):
+        stop_motors()
+        return False
 
-    state_align_imu(yaw_return)
+    if not state_align_imu(yaw_return):
+        stop_motors()
+        print("Falha no alinhamento IMU da etapa de retorno.")
+        return False
 
     current_state = STATE_END
 
@@ -606,6 +660,7 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
     print("MISSÃO CONCLUÍDA")
+    return True
 
 # ============================================================
 # Programa principal

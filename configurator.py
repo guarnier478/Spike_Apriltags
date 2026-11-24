@@ -1,4 +1,3 @@
-import ast
 import os
 import sys
 
@@ -6,7 +5,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QListWidget, QStackedWidget, QScrollArea, QFrame, QTextBrowser,
     QRadioButton, QButtonGroup, QSpinBox, QDoubleSpinBox, QCheckBox, QLineEdit,
-    QMessageBox, QFileDialog, QAbstractSpinBox
+    QMessageBox, QFileDialog
 )
 from PySide6.QtCore import Qt, Signal, QObject, QEvent
 from PySide6.QtGui import QFont
@@ -14,10 +13,57 @@ from PySide6.QtGui import QFont
 from parser import parse_config_file
 from writer import (
     convert_value_to_py_str,
-    save_changes_safely,
-    validate_synchronization,
-    write_file,
+    save_changes_transactionally,
 )
+
+
+CANONICAL_FIRMWARE_FILES = ("legacy201.py", "Openmv450.py")
+
+
+def normalize_choice_value(value):
+    """Remove list brackets repeatedly without creating nested lists."""
+    normalized = str(value).strip()
+    while normalized.startswith('[') and normalized.endswith(']'):
+        normalized = normalized[1:-1].strip()
+    return normalized
+
+
+def resolve_firmware_files(script_dir, candidates=None, selected_folder=None):
+    """Resolve exactly the two canonical firmware files."""
+    script_dir = os.path.abspath(script_dir)
+
+    if selected_folder:
+        search_dir = os.path.abspath(selected_folder)
+        missing = [
+            name for name in CANONICAL_FIRMWARE_FILES
+            if not os.path.isfile(os.path.join(search_dir, name))
+        ]
+        if missing:
+            return None, missing
+        return [
+            os.path.join(search_dir, name)
+            for name in CANONICAL_FIRMWARE_FILES
+        ], []
+
+    for search_dir in (os.getcwd(), os.path.abspath(script_dir)):
+        candidates_found = [
+            os.path.join(search_dir, name)
+            for name in CANONICAL_FIRMWARE_FILES
+            if os.path.isfile(os.path.join(search_dir, name))
+        ]
+        if len(candidates_found) == len(CANONICAL_FIRMWARE_FILES):
+            return candidates_found, []
+
+    missing = []
+    for search_dir in (os.getcwd(), os.path.abspath(script_dir)):
+        for name in CANONICAL_FIRMWARE_FILES:
+            if os.path.isfile(os.path.join(search_dir, name)):
+                continue
+            if name not in missing:
+                missing.append(name)
+    if len(missing) == 0:
+        missing = list(CANONICAL_FIRMWARE_FILES)
+    return None, missing
 
 # ==========================================================
 # CUSTOM WIDGETS
@@ -91,11 +137,18 @@ class ParameterWidget(QFrame):
             sb = QSpinBox()
             v_min = int(self.metadata.get('min', 0))
             v_max = int(self.metadata.get('max', 9999))
+            if self.name == 'TAG_REAL_SIZE_CM':
+                v_min = 1
             sb.setRange(v_min, v_max)
             try:
                 sb.setValue(int(self.original_val_str))
-            except ValueError:
-                sb.setValue(v_min)
+            except (ValueError, TypeError):
+                raise ValueError(
+                    "Valor inteiro inválido para '{}' em {}: {}".format(
+                        self.name, os.path.basename(var_info.filepath),
+                        self.original_val_str
+                    )
+                )
             #sb.setStyleSheet("QSpinBox { background-color: #3c3f41; color: #bbbbbb; padding: 4px; border-radius: 4px; }")
             layout.addWidget(sb)
             self.control = sb
@@ -104,12 +157,19 @@ class ParameterWidget(QFrame):
             dsb = QDoubleSpinBox()
             v_min = float(self.metadata.get('min', 0.0))
             v_max = float(self.metadata.get('max', 9999.0))
+            if self.name == 'TAG_REAL_SIZE_CM':
+                v_min = 0.1
             dsb.setRange(v_min, v_max)
             dsb.setDecimals(3)
             try:
                 dsb.setValue(float(self.original_val_str))
-            except ValueError:
-                dsb.setValue(v_min)
+            except (ValueError, TypeError):
+                raise ValueError(
+                    "Valor decimal inválido para '{}' em {}: {}".format(
+                        self.name, os.path.basename(var_info.filepath),
+                        self.original_val_str
+                    )
+                )
             #sb.setStyleSheet("QDoubleSpinBox { background-color: #3c3f41; color: #bbbbbb; padding: 4px; border-radius: 4px; }")
             layout.addWidget(dsb)
             self.control = dsb
@@ -137,9 +197,14 @@ class ParameterWidget(QFrame):
                 
                 if opt == current_clean_val:
                     rb.setChecked(True)
-            
-            if self.button_group.checkedButton() is None and options_list:
-                self.button_group.buttons()[0].setChecked(True)
+
+            if self.button_group.checkedButton() is None:
+                raise ValueError(
+                    "Valor '{}' não pertence às opções configuradas para '{}' em {}.".format(
+                        current_clean_val, self.name,
+                        os.path.basename(var_info.filepath)
+                    )
+                )
 
             container_widget = QWidget()
             container_widget.setLayout(choice_layout)
@@ -171,7 +236,6 @@ class ParameterWidget(QFrame):
             checked_button = self.control.checkedButton()
             if checked_button:
                 chosen_val = checked_button.text()
-                # Se continha colchetes no arquivo original, preserva salvando como tipo numérico [3]
                 if '[' in self.original_val_str and ']' in self.original_val_str:
                     return f"[{chosen_val}]"
                 return chosen_val
@@ -371,48 +435,74 @@ class ExperimentConfigurator(QMainWindow):
         file_updates = {}
         chosen_tag_value = None
 
-        # 1. Recupera o valor numérico puro da escolha do usuário para sincronizar perfeitamente
+        # Recupera o valor escolhido para TAG_ALVO/LISTA_DE_TAGS.
         for pw in self.param_widgets:
             if pw.name == 'LISTA_DE_TAGS':
-                val = pw.get_value()
-                chosen_tag_value = val.replace('[', '').replace(']', '').strip()
+                chosen_tag_value = normalize_choice_value(pw.get_value())
                 break
 
-        # 2. Popula o dicionário de atualizações respeitando os formatos matemáticos exatos
         for pw in self.param_widgets:
             f = pw.var_info.filepath
             if f not in file_updates:
                 file_updates[f] = {}
-            
+
+            current_value = pw.get_value()
+            if pw.name == 'TAG_ALVO' and chosen_tag_value is not None:
+                current_value = int(chosen_tag_value)
+            elif pw.name == 'LISTA_DE_TAGS' and chosen_tag_value is not None:
+                current_value = "[{}]".format(chosen_tag_value)
+
+            original_value = pw.original_val_str.strip()
+            original_normalized = original_value
+            if pw.name in ('TAG_ALVO', 'LISTA_DE_TAGS') and chosen_tag_value is not None:
+                if pw.name == 'TAG_ALVO':
+                    original_normalized = str(int(original_value))
+                else:
+                    original_normalized = "[{}]".format(
+                        normalize_choice_value(original_value)
+                    )
+
+            if str(current_value).strip() == str(original_normalized).strip():
+                continue
+
             if pw.name == 'TAG_ALVO' and chosen_tag_value is not None:
                 file_updates[f][pw.name] = int(chosen_tag_value) # Força tipo INT puro no arquivo da câmera
             elif pw.name == 'LISTA_DE_TAGS' and chosen_tag_value is not None:
-                file_updates[f][pw.name] = f"[{chosen_tag_value}]" # Força formato de lista Python [3] no robô
+                file_updates[f][pw.name] = "[{}]".format(chosen_tag_value)
+            elif pw.name == 'LISTA_DE_RECENTER':
+                file_updates[f][pw.name] = "[{}]".format(
+                    normalize_choice_value(pw.get_value())
+                )
             else:
-                file_updates[f][pw.name] = pw.get_value()
+                file_updates[f][pw.name] = convert_value_to_py_str(
+                    current_value, pw.original_val_str
+                )
 
-        # 3. Varredura e injeção redundante de segurança nos mapas
+        # Injeta a sincronização apenas quando o usuário alterou o alvo.
         for f in self.target_files:
             if f not in file_updates:
                 file_updates[f] = {}
-            if 'Openmv450.py' in f and chosen_tag_value is not None:
-                file_updates[f]['TAG_ALVO'] = int(chosen_tag_value)
-            elif 'legacy201.py' in f and chosen_tag_value is not None:
-                file_updates[f]['LISTA_DE_TAGS'] = f"[{chosen_tag_value}]"
+            for pw in self.param_widgets:
+                if pw.name == 'LISTA_DE_TAGS':
+                    if pw.get_value() != pw.original_val_str:
+                        if os.path.basename(f) == 'Openmv450.py':
+                            file_updates[f]['TAG_ALVO'] = int(chosen_tag_value)
+                        elif os.path.basename(f) == 'legacy201.py':
+                            file_updates[f]['LISTA_DE_TAGS'] = "[{}]".format(chosen_tag_value)
+                    break
 
-        # 4. Escreve os dados de forma definitiva nos arquivos de script
         error_msgs = []
-        for f, updates in file_updates.items():
-            try:
-                save_changes_safely(f, updates)
-            except Exception as e:
-                error_msgs.append(f"Erro ao salvar {os.path.basename(f)}: {str(e)}")
+        file_updates = {f: updates for f, updates in file_updates.items() if updates}
+        if not file_updates:
+            QMessageBox.information(
+                self, "Nenhuma alteração", "Nenhum parâmetro foi alterado."
+            )
+            return
 
-        # 5. Validação cruzada nativa do writer.py (Agora passa com sucesso total)
         try:
-            validate_synchronization(self.target_files)
+            save_changes_transactionally(file_updates)
         except Exception as e:
-            error_msgs.append(f"Erro de Validação Cruzada: {str(e)}")
+            error_msgs.append("Erro de transação: {}".format(str(e)))
 
         if error_msgs:
             QMessageBox.critical(
@@ -454,33 +544,33 @@ if __name__ == "__main__":
     font = QFont("Segoe UI", 10)
     app.setFont(font)
 
-    default_files = ['legacy201.py', 'Openmv450.py']
-    target_files = []
-    
-    for f in default_files:
-        if os.path.exists(f):
-            target_files.append(f)
-        else:
-            rel_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f)
-            if os.path.exists(rel_path):
-                target_files.append(rel_path)
+    target_files, missing = resolve_firmware_files(
+        os.path.dirname(os.path.abspath(__file__))
+    )
 
-    if len(target_files) < 2:
+    if missing:
         QMessageBox.information(
             None, 
             "Seleção de Arquivos", 
-            "Os arquivos 'legacy201.py' e 'Openmv450.py' não foram encontrados na pasta atual.\n"
-            "Selecione a pasta que os contém a seguir."
+            "Os arquivos canônicos não foram encontrados em local inequívoco:\n"
+            + "\n".join(missing)
+            + "\n\nSelecione a pasta que os contém a seguir."
         )
         folder = QFileDialog.getExistingDirectory(None, "Selecione a pasta do experimento")
         if folder:
-            for f in default_files:
-                p = os.path.join(folder, f)
-                if os.path.exists(p):
-                    target_files.append(p)
-                else:
-                    QMessageBox.critical(None, "Erro", f"Arquivo {f} não encontrado na pasta selecionada.")
-                    sys.exit(1)
+            target_files, missing = resolve_firmware_files(
+                os.path.dirname(os.path.abspath(__file__)),
+                [os.path.join(folder, name) for name in CANONICAL_FIRMWARE_FILES],
+                selected_folder=folder
+            )
+            if missing:
+                QMessageBox.critical(
+                    None,
+                    "Erro",
+                    "Arquivos canônicos não encontrados na pasta selecionada:\n"
+                    + "\n".join(missing)
+                )
+                sys.exit(1)
         else:
             sys.exit(0)
 

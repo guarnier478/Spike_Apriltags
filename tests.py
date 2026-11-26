@@ -182,13 +182,23 @@ class AuditTests(unittest.TestCase):
                 self.legacy: {"LISTA_DE_TAGS": "[5]"},
             })
 
-    def test_recenter_remains_flat_list(self):
+    def test_recenter_update_synchronizes_both_firmwares(self):
         writer.save_changes_transactionally({
-            self.legacy: {"LISTA_DE_RECENTER": "[4]"}
+            self.legacy: {"LISTA_DE_RECENTER": "[4]"},
+            self.openmv: {"TAG_RECENTER": 4},
         })
-        text = self.read(self.legacy)
-        self.assertIn("LISTA_DE_RECENTER = [4]", text)
-        self.assertNotIn("LISTA_DE_RECENTER = [[4]]", text)
+        legacy_text = self.read(self.legacy)
+        openmv_text = self.read(self.openmv)
+        self.assertIn("LISTA_DE_RECENTER = [4]", legacy_text)
+        self.assertIn("TAG_RECENTER = 4", openmv_text)
+        self.assertNotIn("LISTA_DE_RECENTER = [[4]]", legacy_text)
+        writer.validate_synchronization([self.legacy, self.openmv])
+
+    def test_recenter_mismatch_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "TAG_RECENTER"):
+            writer.save_changes_transactionally({
+                self.legacy: {"LISTA_DE_RECENTER": "[4]"}
+            })
 
     def test_transaction_rolls_back_after_replacement_failure(self):
         before_legacy = self.read(self.legacy)
@@ -232,9 +242,9 @@ class AuditTests(unittest.TestCase):
 
     def test_openmv_dynamic_tag_compatibility(self):
         text = self.read(self.openmv)
-        self.assertIn("if abs(tag.id) == tag_alvo:", text)
-        self.assertIn("return tag", text)
-        self.assertIn("TAGS_MISSAO", text)
+        self.assertIn("def resolve_expected_id(current_mode, stage_targets=STAGE_TARGETS):", text)
+        self.assertIn("def select_target_tag(tags, expected_id):", text)
+        self.assertIn("if abs(tag.id) == expected_id:", text)
         self.assertIn("payload_str", text)
         self.assertIn("IIXXDDY", text)
 
@@ -249,27 +259,20 @@ class AuditTests(unittest.TestCase):
         select = ns["select_target_tag"]
 
         class Tag:
-            def __init__(self, tag_id):
+            def __init__(self, tag_id, rect=(0, 0, 20, 20)):
                 self.id = tag_id
-                self.rect = (0, 0, 20, 20)
+                self.rect = rect
 
-        def selected(ids):
-            tags = [Tag(tag_id) for tag_id in ids]
-            return select(tags, 3, [3, 4, 5, 0])
+        tags = [Tag(3), Tag(5), Tag(0)]
+        self.assertEqual(select(tags, 3).id, 3)
+        self.assertEqual(select(tags, 5).id, 5)
+        self.assertEqual(select(tags, 0).id, 0)
+        self.assertIsNone(select(tags, 4))
+        self.assertIsNone(select(tags, None))
+        self.assertIsNone(select([Tag(3, (0, 0, 1, 1))], 3))
 
-        self.assertEqual(selected([3]).id, 3)
-        self.assertEqual(selected([5]).id, 5)
-        self.assertEqual(selected([0]).id, 0)
-        self.assertEqual(selected([3, 5]).id, 3)
-        self.assertIsNone(selected([1, 2]))
-
-        accepted_main = [3]
-        accepted_recenter = [4, 5]
-        accepted_return = [0]
-        self.assertIn(selected([3]).id, accepted_main)
-        self.assertIn(selected([5]).id, accepted_recenter)
-        self.assertIn(selected([0]).id, accepted_return)
-        self.assertNotIn(selected([3, 5]).id, accepted_recenter)
+        larger = Tag(3, (0, 0, 30, 30))
+        self.assertIs(select([Tag(3), larger], 3), larger)
 
     def test_approach_persistent_loss_and_momentary_recovery(self):
         ns = self.load_legacy_functions(["decode_payload_int", "stop_motors", "algorithm_approach"])

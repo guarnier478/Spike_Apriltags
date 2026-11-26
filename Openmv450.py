@@ -1,9 +1,9 @@
 # ----------------------------------------------------------
-# OpenMV_yaw_SYNC_INT32_v3.py
+# OpenMV_yaw_SYNC_INT32_v4.py
 # Envio compatível com LEGO SPIKE Legacy via LPF2 (modo Int32)
+# Sincronização determinística de fase via CMD_SELECT (modos 0, 1, 2)
 # Payload fixo de 7 dígitos: IIXXDDY
-# Exemplo: 0515305 → ID=05, X=15, Dist=30cm, Y=9
-# Ausência de tag: 9999999
+# Ausência de tag ou modo inválido: 9999999
 # ----------------------------------------------------------
 
 import sensor, image, time, micropython, LPF2
@@ -20,6 +20,14 @@ TAG_ALVO = 3
 # @description:
 # Define qual AprilTag será o alvo sincronizado da primeira etapa da missão.
 
+TAG_RECENTER = 5
+# @label: Tag alvo (Sub-missão 2)
+# @group: Missão Pedagógica
+# @type: choice
+# @options: 4, 5
+# @description:
+# Define qual AprilTag será o alvo sincronizado da etapa de recentralização.
+
 ALPHA = 0.2
 # @label: Alpha (Suavização)
 # @group: OpenMV
@@ -30,7 +38,7 @@ ALPHA = 0.2
 # Fator de suavização (filtro AMCL-like) para a orientação yaw.
 # Valores menores suavizam mais, porém aumentam o atraso.
 
-TAG_REAL_SIZE_CM = 5.8
+TAG_REAL_SIZE_CM = 5.0
 # @label: Tamanho real da tag
 # @group: Calibração
 # @type: float
@@ -41,7 +49,6 @@ TAG_REAL_SIZE_CM = 5.8
 # ==========================================================
 
 # --- Inicialização da câmera ---
-TAGS_MISSAO = [3, 4, 5, 0]
 sensor.reset()
 sensor.set_pixformat(sensor.GRAYSCALE)
 sensor.set_framesize(sensor.QVGA)
@@ -54,9 +61,14 @@ f_x, f_y = 250, 250
 c_x, c_y = 160, 120
 FOCAL_PX = 250
 
-# --- LPF2 setup ---
-modes = [LPF2.mode('int32', type=LPF2.DATA32)]  # transmissão numérica
+# --- LPF2 setup (3 modos Int32: 0=Main, 1=Recenter, 2=Return) ---
+modes = [
+    LPF2.mode('mode0', type=LPF2.DATA32),
+    LPF2.mode('mode1', type=LPF2.DATA32),
+    LPF2.mode('mode2', type=LPF2.DATA32),
+]
 lpf2 = None
+
 
 def initialize_lpf2():
     global lpf2
@@ -67,19 +79,25 @@ def initialize_lpf2():
                 LPF2.SPIKE_Ultrasonic, timer=4, freq=5
             )
         lpf2.initialize()
-        print("LPF2 inicializado.")
+        print("LPF2 inicializado com 3 modos.")
         return True
     except Exception as exc:
         print("Falha ao inicializar LPF2:", exc)
         lpf2 = None
         return False
 
+
 initialize_lpf2()
 
-# --- Configuração das tags ---
+# --- Configuração das tags e mapeamento estrito de fase ---
 TAG_FAMILY = image.TAG36H11
-
 NO_TAG_VALUE = 9999999
+
+STAGE_TARGETS = {
+    0: TAG_ALVO,
+    1: TAG_RECENTER,
+    2: 0,
+}
 
 # --- AMCL-like ---
 yaw_deg_smooth = 0.0
@@ -90,25 +108,17 @@ DIST_K = TAG_REAL_SIZE_CM * FOCAL_PX
 clock = time.clock()
 last_print_time = time.ticks_ms()
 
-# ==========================================================
-# NOVA FUNÇÃO yaw_geom_digit_from_rect() - lógica exponencial
-# ==========================================================
+
 def yaw_geom_digit_from_rect(rect):
-    """
-    Calcula Y (yaw) como (2 * h / w) ** k, saturado entre 0 e 9.
-    - k = 2.5 define a sensibilidade.
-    - Y = 2 indica perpendicularidade.
-    - Y = 9 indica grande inclinação.
-    """
     if not rect or len(rect) < 4:
-        return 5  # valor neutro se falhar
+        return 5
 
     w = rect[2]
     h = rect[3]
     if w <= 0:
-        w = 1  # evita divisão por zero
+        w = 1
 
-    k = 2.5  # fator exponencial calibrado
+    k = 2.5
     Y_raw = 2 * ((h / w) ** k)
 
     if Y_raw > 9:
@@ -117,35 +127,49 @@ def yaw_geom_digit_from_rect(rect):
         Y_raw = 0
 
     Y_int = int(round(Y_raw))
-    print("Y_raw: {:.2f} | Y_int: {}".format(Y_raw, Y_int))  # debug na IDE
     return Y_int
-# ==========================================================
+
 
 def deg_from_digit(Y):
     return (Y - 5) * (45.0 / 5.0)
+
 
 def digit_from_deg(yaw_deg):
     y = 5 + (yaw_deg * (5.0 / 45.0))
     return max(0, min(9, int(round(y))))
 
-def select_target_tag(tags, tag_alvo, tags_missao):
-    for tag in tags:
-        if abs(tag.id) == tag_alvo:
-            rect = getattr(tag, "rect", None)
-            if rect and len(rect) >= 4 and rect[2] > 1:
-                return tag
 
-    for accepted_id in tags_missao:
-        for tag in tags:
+def resolve_expected_id(current_mode, stage_targets=STAGE_TARGETS):
+    if current_mode not in stage_targets:
+        return None
+    return stage_targets[current_mode]
+
+
+def select_target_tag(tags, expected_id):
+    """
+    Selecao estrita por objetivo vigente:
+    - Aceita somente deteccoes cujo ID corresponda a expected_id.
+    - Ignora tags de outras etapas (zero fallback).
+    - Valida geometria (rect com largura e altura validas).
+    - Seleciona a deteccao de maior area valida.
+    """
+    if expected_id is None:
+        return None
+
+    best_tag = None
+    best_area = 0
+
+    for tag in tags:
+        if abs(tag.id) == expected_id:
             rect = getattr(tag, "rect", None)
-            if (
-                abs(tag.id) == accepted_id
-                and rect
-                and len(rect) >= 4
-                and rect[2] > 1
-            ):
-                return tag
-    return None
+            if rect and len(rect) >= 4 and rect[2] > 1 and rect[3] > 1:
+                area = rect[2] * rect[3]
+                if area > best_area:
+                    best_area = area
+                    best_tag = tag
+
+    return best_tag
+
 
 # ----------------------------------------------------------
 # Loop principal
@@ -160,7 +184,11 @@ while True:
         tag_found = False
         payload_int = NO_TAG_VALUE
 
-        target_tag_obj = select_target_tag(tags, TAG_ALVO, TAGS_MISSAO)
+        is_connected = bool(lpf2 is not None and getattr(lpf2, "connected", False))
+        current_mode = getattr(lpf2, "current_mode", None) if is_connected else None
+        expected_id = resolve_expected_id(current_mode) if is_connected else None
+
+        target_tag_obj = select_target_tag(tags, expected_id)
 
         if target_tag_obj is not None:
             rect = target_tag_obj.rect
@@ -169,7 +197,7 @@ while True:
                 if w > 1:
                     tag_found = True
                     cx = int(target_tag_obj.cx)
-                    cx = max(0, min(320, cx))
+                    cx = max(0, min(319, cx))
 
                     # --- Distância estimada (cm) ---
                     z_cm = int(DIST_K / w)
@@ -195,13 +223,18 @@ while True:
                     # --- Print de Debug ---
                     now = time.ticks_ms()
                     if time.ticks_diff(now, last_print_time) > 300:
-                        print("FPS:{:.1f} | ID:{} TARGET! | X:{} | Dist:{}cm".format(
-                            fps, target_tag_obj.id, x_99, z_cm
+                        print("FPS:{:.1f} | M:{} | ID:{} TARGET! | X:{} | Dist:{}cm".format(
+                            fps, current_mode, target_tag_obj.id, x_99, z_cm
                         ))
                         last_print_time = now
 
         if not tag_found:
-            print("FPS:{:.1f} | Nenhuma tag detectada".format(fps))
+            now = time.ticks_ms()
+            if time.ticks_diff(now, last_print_time) > 300:
+                print("FPS:{:.1f} | M:{} | Esp:{} | Nenhuma tag alvo".format(
+                    fps, current_mode, expected_id
+                ))
+                last_print_time = now
 
         # --- Envio ao hub como Int32 ---
         try:

@@ -435,61 +435,65 @@ class ExperimentConfigurator(QMainWindow):
         file_updates = {}
         chosen_tag_value = None
 
-        # Recupera o valor escolhido para TAG_ALVO/LISTA_DE_TAGS.
+        # Os valores editáveis no SPIKE são a fonte de verdade dos dois pares.
+        sync_pairs = (
+            ("LISTA_DE_TAGS", "TAG_ALVO", "Openmv450.py"),
+            ("LISTA_DE_RECENTER", "TAG_RECENTER", "Openmv450.py"),
+        )
+        selected_values = {}
+        widgets_by_name = {}
         for pw in self.param_widgets:
-            if pw.name == 'LISTA_DE_TAGS':
-                chosen_tag_value = normalize_choice_value(pw.get_value())
-                break
+            widgets_by_name.setdefault(pw.name, []).append(pw)
+
+        for source_name, target_name, _ in sync_pairs:
+            source_widgets = widgets_by_name.get(source_name, [])
+            if source_widgets:
+                selected_values[source_name] = normalize_choice_value(
+                    source_widgets[0].get_value()
+                )
 
         for pw in self.param_widgets:
-            f = pw.var_info.filepath
-            if f not in file_updates:
-                file_updates[f] = {}
-
+            filepath = pw.var_info.filepath
             current_value = pw.get_value()
-            if pw.name == 'TAG_ALVO' and chosen_tag_value is not None:
-                current_value = int(chosen_tag_value)
-            elif pw.name == 'LISTA_DE_TAGS' and chosen_tag_value is not None:
-                current_value = "[{}]".format(chosen_tag_value)
 
-            original_value = pw.original_val_str.strip()
-            original_normalized = original_value
-            if pw.name in ('TAG_ALVO', 'LISTA_DE_TAGS') and chosen_tag_value is not None:
-                if pw.name == 'TAG_ALVO':
-                    original_normalized = str(int(original_value))
-                else:
-                    original_normalized = "[{}]".format(
-                        normalize_choice_value(original_value)
-                    )
-
-            if str(current_value).strip() == str(original_normalized).strip():
+            if str(current_value).strip() == str(pw.original_val_str).strip():
                 continue
 
-            if pw.name == 'TAG_ALVO' and chosen_tag_value is not None:
-                file_updates[f][pw.name] = int(chosen_tag_value) # Força tipo INT puro no arquivo da câmera
-            elif pw.name == 'LISTA_DE_TAGS' and chosen_tag_value is not None:
-                file_updates[f][pw.name] = "[{}]".format(chosen_tag_value)
-            elif pw.name == 'LISTA_DE_RECENTER':
-                file_updates[f][pw.name] = "[{}]".format(
-                    normalize_choice_value(pw.get_value())
+            file_updates.setdefault(filepath, {})
+            if pw.name in selected_values:
+                file_updates[filepath][pw.name] = "[{}]".format(
+                    selected_values[pw.name]
                 )
             else:
-                file_updates[f][pw.name] = convert_value_to_py_str(
+                file_updates[filepath][pw.name] = convert_value_to_py_str(
                     current_value, pw.original_val_str
                 )
 
-        # Injeta a sincronização apenas quando o usuário alterou o alvo.
-        for f in self.target_files:
-            if f not in file_updates:
-                file_updates[f] = {}
-            for pw in self.param_widgets:
-                if pw.name == 'LISTA_DE_TAGS':
-                    if pw.get_value() != pw.original_val_str:
-                        if os.path.basename(f) == 'Openmv450.py':
-                            file_updates[f]['TAG_ALVO'] = int(chosen_tag_value)
-                        elif os.path.basename(f) == 'legacy201.py':
-                            file_updates[f]['LISTA_DE_TAGS'] = "[{}]".format(chosen_tag_value)
-                    break
+        # Quando qualquer lista editável muda, atualiza automaticamente
+        # sua variável equivalente no firmware OpenMV.
+        for source_name, target_name, target_filename in sync_pairs:
+            source_widgets = widgets_by_name.get(source_name, [])
+            if not source_widgets:
+                continue
+            source_widget = source_widgets[0]
+            selected = selected_values[source_name]
+            original = normalize_choice_value(source_widget.original_val_str)
+            if selected == original:
+                continue
+
+            target_widgets = widgets_by_name.get(target_name, [])
+            target_filepath = next(
+                (path for path in self.target_files
+                 if os.path.basename(path) == target_filename),
+                None,
+            )
+            if target_filepath is None:
+                raise ValueError(
+                    "Arquivo necessário para sincronizar '{}' não foi encontrado.".format(
+                        target_name
+                    )
+                )
+            file_updates.setdefault(target_filepath, {})[target_name] = int(selected)
 
         error_msgs = []
         file_updates = {f: updates for f, updates in file_updates.items() if updates}

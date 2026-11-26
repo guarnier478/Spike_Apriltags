@@ -2,11 +2,24 @@
 # 1 tag apenas
 # ----------------------------------------------------------
 
-from hub import port
+try:
+    from hub import port
+    import hub
+except ImportError:
+    if "hub" not in globals():
+        hub = None
+    if "port" not in globals():
+        port = None
+
 from time import sleep
 import time
-import hub
 import sys
+
+# Compatibilidade de temporização para ambientes fora do MicroPython
+if not hasattr(time, "ticks_ms"):
+    time.ticks_ms = lambda: int(time.time() * 1000)
+if not hasattr(time, "ticks_diff"):
+    time.ticks_diff = lambda t1, t2: t1 - t2
 
 # ==========================================================
 # CONFIGURAÇÃO DO EXPERIMENTO
@@ -72,6 +85,19 @@ OBJECTIVE_MAIN = "MAIN_TARGET"
 OBJECTIVE_RECENTER = "RECENTER_TRACK"
 OBJECTIVE_RETURN_HOME = "RETURN_HOME"
 
+# Modos LPF2 para sincronização das fases da missão com a OpenMV
+MODE_MAIN = 0
+MODE_RECENTER = 1
+MODE_RETURN = 2
+VALID_OPENMV_MODES = (MODE_MAIN, MODE_RECENTER, MODE_RETURN)
+ACTIVE_OPENMV_MODE = None
+
+# Constantes de Supervisão da Comunicação LPF2
+STATUS_VALID = "VALID"
+STATUS_NO_TAG = "NO_TAG"
+STATUS_INVALID = "INVALID"
+STATUS_COMM_ERROR = "COMM_ERROR"
+
 # Plano de missão dinâmico baseado nas escolhas da interface gráfica
 MISSION_PLAN = [
     {
@@ -92,10 +118,12 @@ MISSION_PLAN = [
 ]
 
 # --- Dispositivos ---
-# (Aqui continua o seu código original de inicialização de motores, sensores, etc.)
-openmv = port.B.device
-motorE = port.E.motor
-motorF = port.F.motor
+if "openmv" not in globals():
+    openmv = getattr(port, "B", None).device if (port is not None and hasattr(port, "B")) else None
+if "motorE" not in globals():
+    motorE = getattr(port, "E", None).motor if (port is not None and hasattr(port, "E")) else None
+if "motorF" not in globals():
+    motorF = getattr(port, "F", None).motor if (port is not None and hasattr(port, "F")) else None
 
 NO_TAG_VALUE = 9999999
 EXPECTED_PAYLOAD_LEN = 7
@@ -118,21 +146,188 @@ STATE_END = "STATE_END"
 
 GIRO_RECENTER = 90
 
+
+# ============================================================
+# Supervisão e Leitura Centralizada da OpenMV (LPF2)
+# ============================================================
+
+def classify_openmv_payload(raw):
+    """
+    Classifica o payload recebido da OpenMV:
+    - STATUS_COMM_ERROR: Leitura nula ou falha no barramento de comunicação
+    - STATUS_NO_TAG: Comunicação ativa, câmera não detectou tag esperada (9999999)
+    - STATUS_VALID: Payload decodificado com sucesso dentro dos limites físicos
+    - STATUS_INVALID: Payload recebido, mas com formato ou valores inconsistentes
+    """
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    status_no_tag = globals().get("STATUS_NO_TAG", "NO_TAG")
+    status_invalid = globals().get("STATUS_INVALID", "INVALID")
+    status_valid = globals().get("STATUS_VALID", "VALID")
+    no_tag_val = globals().get("NO_TAG_VALUE", 9999999)
+
+    if raw is None:
+        return status_comm
+
+    try:
+        val = int(raw)
+    except (ValueError, TypeError):
+        return status_invalid
+
+    if val < 0 or val > 9999999:
+        return status_invalid
+
+    if val == no_tag_val or raw == no_tag_val or str(raw).strip() == str(no_tag_val):
+        return status_no_tag
+
+    decoded = decode_payload_int(raw)
+    if decoded is None:
+        return status_invalid
+
+    tag_id, x_99, dist_cm, yaw_digit = decoded
+    if 0 <= tag_id <= 99 and 0 <= x_99 <= 99 and 0 <= dist_cm <= 99 and 0 <= yaw_digit <= 9:
+        return status_valid
+
+    return status_invalid
+
+
+def unpack_payload_reading(reading):
+    """
+    Normaliza a leitura para garantir compatibilidade transparente entre
+    a tupla (status, raw) e mocks ou chamadas legadas que retornam diretamente
+    o valor bruto.
+    """
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    if isinstance(reading, tuple) and len(reading) == 2:
+        return reading[0], reading[1]
+
+    raw = reading
+    if raw is None:
+        return status_comm, None
+
+    if "classify_openmv_payload" in globals():
+        status = classify_openmv_payload(raw)
+    else:
+        no_tag_val = globals().get("NO_TAG_VALUE", 9999999)
+        if raw == no_tag_val or str(raw).strip() == str(no_tag_val):
+            status = globals().get("STATUS_NO_TAG", "NO_TAG")
+        else:
+            status = globals().get("STATUS_VALID", "VALID")
+    return status, raw
+
+
 def read_openmv_payload():
+    """
+    Centraliza a leitura do dispositivo OpenMV e supervisiona o canal LPF2.
+    Retorna uma tupla: (status, raw_value).
+    Em caso de falha de comunicação, garante o registro e retorno de STATUS_COMM_ERROR.
+    """
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    status_no_tag = globals().get("STATUS_NO_TAG", "NO_TAG")
+    status_invalid = globals().get("STATUS_INVALID", "INVALID")
+    status_valid = globals().get("STATUS_VALID", "VALID")
+    no_tag_val = globals().get("NO_TAG_VALUE", 9999999)
+
+    global openmv
+    if "openmv" not in globals() or openmv is None:
+        try:
+            if "port" in globals() and port is not None and hasattr(port, "B"):
+                openmv = port.B.device
+        except Exception as exc:
+            print("FALHA DE COMUNICACAO: porta B inacessivel:", exc)
+            stop_motors()
+            return status_comm, None
+
+    if "openmv" not in globals() or openmv is None:
+        print("FALHA DE COMUNICACAO: dispositivo OpenMV nao encontrado.")
+        stop_motors()
+        return status_comm, None
+
     try:
         data = openmv.get()
-        return data[0] if data else NO_TAG_VALUE
+        if data is None or len(data) == 0 or data[0] is None:
+            print("FALHA DE COMUNICACAO: openmv.get() retornou vazio ou nulo.")
+            stop_motors()
+            return status_comm, None
+
+        raw = data[0]
+        if "classify_openmv_payload" in globals():
+            status = classify_openmv_payload(raw)
+        else:
+            if raw == no_tag_val or str(raw).strip() == str(no_tag_val):
+                status = status_no_tag
+            else:
+                decoded = decode_payload_int(raw)
+                status = status_valid if decoded else status_invalid
+
+        return status, raw
     except Exception as exc:
-        print("Falha ao ler payload da OpenMV:", exc)
-        return NO_TAG_VALUE
+        print("FALHA DE COMUNICACAO no openmv.get():", exc)
+        stop_motors()
+        return status_comm, None
+
+
+def set_openmv_mode(mode_idx):
+    """
+    Solicita a mudanca de modo da OpenMV via comando LPF2 (openmv.mode).
+
+    LIMITACAO ESTRUTURAL DOCUMENTADA:
+    O protocolo LPF2 em modo Int32 (payload IIXXDDY) nao fornece telemetria
+    ou echo de confirmacao do modo ativo no sensor para o SPIKE. Portanto,
+    uma leitura subsequente sem COMM_ERROR comprova apenas que o canal LPF2
+    permanece ativo e comunicando, mas NAO constitui confirmacao efetiva de
+    que a OpenMV chaveou internamente para o modo solicitado. Essa limitacao
+    e inerente ao protocolo LPF2 sem canais bidirecionais de confirmacao.
+    """
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    valid_modes = globals().get("VALID_OPENMV_MODES", (0, 1, 2))
+
+    global ACTIVE_OPENMV_MODE, openmv
+    if mode_idx not in valid_modes:
+        print("Modo OpenMV invalido solicitado:", mode_idx)
+        stop_motors()
+        return False
+
+    try:
+        if "openmv" not in globals() or openmv is None:
+            if "port" in globals() and port is not None and hasattr(port, "B"):
+                openmv = port.B.device
+        if "openmv" not in globals() or openmv is None:
+            raise OSError("Dispositivo OpenMV nao inicializado na porta B")
+
+        # 1. Envio do comando de selecao de modo via LPF2
+        openmv.mode(mode_idx)
+        sleep(0.05)
+
+        # 2. Verificacao de presenca de comunicacao ativa apos o comando
+        reading = read_openmv_payload()
+        if isinstance(reading, tuple) and len(reading) == 2:
+            status, _ = reading
+        elif reading is None:
+            status = status_comm
+        else:
+            status = globals().get("STATUS_VALID", "VALID")
+
+        if status == status_comm or status == "COMM_ERROR":
+            raise OSError("Canal LPF2 sem resposta valida apos comando openmv.mode()")
+
+        ACTIVE_OPENMV_MODE = mode_idx
+        print("Comando de modo {} transmitido com sucesso; comunicacao ativa (modo remoto nao confirmado pelo protocolo LPF2).".format(mode_idx))
+        return True
+    except Exception as exc:
+        print("FALHA DE COMUNICACAO: erro ao alterar modo OpenMV:", exc)
+        stop_motors()
+        return False
+
 
 # ============================================================
 # Funções básicas
 # ============================================================
 
 def stop_motors():
-    motorE.brake()
-    motorF.brake()
+    if "motorE" in globals() and motorE is not None and hasattr(motorE, "brake"):
+        motorE.brake()
+    if "motorF" in globals() and motorF is not None and hasattr(motorF, "brake"):
+        motorF.brake()
 
 
 def tapaogiro():
@@ -334,29 +529,55 @@ def parse_intervalos(s):
 # ============================================================
 
 def algorithm_scan(tag_ids):
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    status_no_tag = globals().get("STATUS_NO_TAG", "NO_TAG")
+    no_tag_val = globals().get("NO_TAG_VALUE", 9999999)
+
     search_start_ms = None
     
     while True:
         if search_start_ms is None:
             search_start_ms = time.ticks_ms()
-        
+
+        # 1. Realizar a leitura antes de qualquer movimento
+        reading = read_openmv_payload()
+        if isinstance(reading, tuple) and len(reading) == 2:
+            status, raw = reading
+        elif reading is None:
+            status, raw = status_comm, None
+        elif reading == no_tag_val or str(reading).strip() == str(no_tag_val):
+            status, raw = status_no_tag, reading
+        else:
+            status, raw = globals().get("STATUS_VALID", "VALID"), reading
+
+        # 2 & 3. Se COMM_ERROR, freia motores e interrompe imediatamente o SCAN
+        if status == status_comm or status == "COMM_ERROR":
+            stop_motors()
+            print("PARADA SEGURA NO SCAN: falha de comunicacao com OpenMV confirmada.")
+            return None
+
+        # 4. Se VALID e a tag corresponder ao objetivo, retorna o identificador
+        decoded = decode_payload_int(raw) if (raw is not None and status != status_comm) else None
+        if status not in (status_no_tag, "NO_TAG") and decoded is not None and decoded[0] in tag_ids:
+            return decoded[0]
+
+        # 5. Se NO_TAG, INVALID ou tag diferente: checar timeout e executar o movimento de busca
+        elapsed = time.ticks_diff(time.ticks_ms(), search_start_ms)
+        if elapsed >= TAPAO_TIMEOUT_MS:
+            stop_motors()
+            return None
+
+        # Executa tapaogiro apenas apos leitura comprovar ausencia/diferenca de tag
         tapaogiro()
-
-        raw = read_openmv_payload()
-        decoded = decode_payload_int(raw)
-
-        if raw == NO_TAG_VALUE or decoded is None or (decoded and decoded[0] not in tag_ids):
-            elapsed = time.ticks_diff(time.ticks_ms(), search_start_ms)
-            if elapsed >= TAPAO_TIMEOUT_MS:
-                stop_motors()
-                return None
-            sleep(INTERVALO_TAPAO)
-            continue
-
-        return decoded[0]
+        sleep(INTERVALO_TAPAO)
 
 
 def algorithm_center(tag_id):
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    status_no_tag = globals().get("STATUS_NO_TAG", "NO_TAG")
+    status_invalid = globals().get("STATUS_INVALID", "INVALID")
+    no_tag_val = globals().get("NO_TAG_VALUE", 9999999)
+
     centraliza_inicio = time.ticks_ms()
     last_print_ms = None
 
@@ -369,10 +590,27 @@ def algorithm_center(tag_id):
             print("Retornando ao SCAN...")
             return False
 
-        raw = read_openmv_payload()
+        reading = read_openmv_payload()
+        if isinstance(reading, tuple) and len(reading) == 2:
+            status, raw = reading
+        elif reading is None:
+            status, raw = status_comm, None
+        elif reading == no_tag_val or str(reading).strip() == str(no_tag_val):
+            status, raw = status_no_tag, reading
+        else:
+            status, raw = globals().get("STATUS_VALID", "VALID"), reading
+
+        # Supervisão ativa: interrupção imediata em falha de comunicação
+        if status == status_comm or status == "COMM_ERROR":
+            stop_motors()
+            print("PARADA SEGURA NO CENTER: falha de comunicacao com OpenMV confirmada.")
+            return False
+
         is_lost = False
 
-        if raw == NO_TAG_VALUE:
+        if status == status_no_tag or status == "NO_TAG":
+            is_lost = True
+        elif status == status_invalid or status == "INVALID":
             is_lost = True
         else:
             decoded = decode_payload_int(raw)
@@ -409,14 +647,33 @@ def algorithm_center(tag_id):
 
 
 def algorithm_approach(target_tag, dist_stop):
+    status_comm = globals().get("STATUS_COMM_ERROR", "COMM_ERROR")
+    status_no_tag = globals().get("STATUS_NO_TAG", "NO_TAG")
+    status_invalid = globals().get("STATUS_INVALID", "INVALID")
+    no_tag_val = globals().get("NO_TAG_VALUE", 9999999)
+
     last_seen = time.time()
     last_direction = 0
     last_tap = time.time()
 
     while True:
-        raw = read_openmv_payload()
+        reading = read_openmv_payload()
+        if isinstance(reading, tuple) and len(reading) == 2:
+            status, raw = reading
+        elif reading is None:
+            status, raw = status_comm, None
+        elif reading == no_tag_val or str(reading).strip() == str(no_tag_val):
+            status, raw = status_no_tag, reading
+        else:
+            status, raw = globals().get("STATUS_VALID", "VALID"), reading
 
-        if raw == NO_TAG_VALUE:
+        # Supervisão ativa: interrupção imediata em falha de comunicação
+        if status == status_comm or status == "COMM_ERROR":
+            stop_motors()
+            print("PARADA SEGURA NO APPROACH: falha de comunicacao com OpenMV confirmada.")
+            return False
+
+        if status == status_no_tag or status == "NO_TAG" or raw == no_tag_val:
             stop_motors()
             if time.time() - last_seen > NO_TAG_TIMEOUT:
                 print("Falha no APPROACH: perda persistente da tag.")
@@ -425,7 +682,7 @@ def algorithm_approach(target_tag, dist_stop):
             continue
 
         decoded = decode_payload_int(raw)
-        if not decoded:
+        if not decoded or status == status_invalid or status == "INVALID":
             stop_motors()
             print("Payload inválido recebido.")
             if time.time() - last_seen > NO_TAG_TIMEOUT:
@@ -467,16 +724,64 @@ def algorithm_approach(target_tag, dist_stop):
             if capture_pause:
                 stop_motors()
                 sleep(0.06)
-                try:
-                    _ = openmv.get()
-                except Exception as exc:
-                    print("Falha ao limpar payload da OpenMV:", exc)
+                # Leitura centralizada de estabilizacao no capture pause
+                pause_reading = read_openmv_payload()
+                if isinstance(pause_reading, tuple) and len(pause_reading) == 2:
+                    p_status, p_raw = pause_reading
+                elif pause_reading is None:
+                    p_status, p_raw = status_comm, None
+                elif pause_reading == no_tag_val or str(pause_reading).strip() == str(no_tag_val):
+                    p_status, p_raw = status_no_tag, pause_reading
+                else:
+                    p_status, p_raw = globals().get("STATUS_VALID", "VALID"), pause_reading
 
-            motorE.pwm(-curr_fwd)
-            motorF.pwm(+curr_fwd)
-            last_direction = 0
-            sleep(0.05)
-            continue
+                if p_status == status_comm or p_status == "COMM_ERROR":
+                    stop_motors()
+                    print("PARADA SEGURA NO APPROACH: falha de comunicacao no capture pause.")
+                    return False
+
+                # Se a leitura for INVALID, NO_TAG ou nao puder ser interpretada com seguranca,
+                # nao continuar o avanco cego sem nova leitura valida
+                if p_status in (status_no_tag, "NO_TAG", status_invalid, "INVALID") or p_raw is None:
+                    stop_motors()
+                    sleep(0.05)
+                    continue
+
+                p_decoded = decode_payload_int(p_raw)
+                if not p_decoded or p_decoded[0] != target_tag:
+                    stop_motors()
+                    sleep(0.05)
+                    continue
+
+                last_seen = time.time()
+                # 1. Utilizar os dados da segunda leitura como referencia atualizada
+                tag_id, x_99, dist_cm, yaw_geom = p_decoded
+
+                # 5. Se a distancia atingir o limite de parada, executar stop_motors() e retornar True
+                if dist_cm <= dist_stop:
+                    stop_motors()
+                    print("TAG {} alcançada no capture pause.".format(tag_id))
+                    sleep(0.5)
+                    return True
+
+                # 2. Reavaliar o desvio lateral X e 3. Reavaliar a distancia ate o objetivo
+                deviation = x_99 - CENTER_X
+                now = time.time()
+                if dist_cm <= DIST_SLOW_THRESHOLD:
+                    curr_fwd = FWD_PWM_SLOW
+                    curr_arc = ARC_PWM_SLOW
+                else:
+                    curr_fwd = FWD_PWM_FAST
+                    curr_arc = ARC_PWM_FAST
+
+            # 6. Se houver desvio lateral (abs(deviation) > DEADBAND_X), nao continuar em linha reta;
+            # avanca em linha reta somente se continuar alinhado dentro da zona morta
+            if abs(deviation) <= DEADBAND_X:
+                motorE.pwm(-curr_fwd)
+                motorF.pwm(+curr_fwd)
+                last_direction = 0
+                sleep(0.05)
+                continue
 
         if deviation > 0:
             if (last_direction != 1) or (now - last_tap > TAP_INTERVAL):
@@ -555,6 +860,12 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
+    if "set_openmv_mode" in globals():
+        if not set_openmv_mode(globals().get("MODE_MAIN", 0)):
+            print("Falha ao sincronizar MODO_MAIN com a OpenMV.")
+            stop_motors()
+            return False
+
     tag = state_scan(LISTA_DE_TAGS)
     if tag is None:
         print("Falha ao localizar a tag principal.")
@@ -594,6 +905,12 @@ def execute_mission_plan(yaw_ref):
     current_state = STATE_RECENTER
 
     print("\n==========", current_state, "==========")
+
+    if "set_openmv_mode" in globals():
+        if not set_openmv_mode(globals().get("MODE_RECENTER", 1)):
+            print("Falha ao sincronizar MODO_RECENTER com a OpenMV.")
+            stop_motors()
+            return False
 
     tag = state_scan(LISTA_DE_RECENTER)
     if tag is None:
@@ -635,6 +952,12 @@ def execute_mission_plan(yaw_ref):
 
     print("\n==========", current_state, "==========")
 
+    if "set_openmv_mode" in globals():
+        if not set_openmv_mode(globals().get("MODE_RETURN", 2)):
+            print("Falha ao sincronizar MODO_RETURN com a OpenMV.")
+            stop_motors()
+            return False
+
     tag = state_scan([0])
     if tag is None:
         print("Falha ao localizar a Tag 0.")
@@ -666,27 +989,40 @@ def execute_mission_plan(yaw_ref):
 # Programa principal
 # ============================================================
 
-try:
-    first = openmv.get()
-    if not first or first[0] is None:
-        raise Exception("sem comunicação")
-except:
-    hub.status.light(hub.status.RED)
-    stop_motors()
-    sys.exit()
+if __name__ == "__main__":
+    if port is not None and hub is not None:
+        status, first = read_openmv_payload()
+        if status == STATUS_COMM_ERROR:
+            print("FALHA INICIAL: Comunicacao com OpenMV nao estabelecida.")
+            try:
+                hub.status.light(hub.status.RED)
+            except:
+                pass
+            stop_motors()
+            sys.exit()
 
-# ================================================
-# Referência inicial do giroscópio
-# ================================================
+        # Sincronização inicial do MODO_MAIN
+        if not set_openmv_mode(MODE_MAIN):
+            print("FALHA INICIAL: Nao foi possivel inicializar MODO_MAIN.")
+            try:
+                hub.status.light(hub.status.RED)
+            except:
+                pass
+            stop_motors()
+            sys.exit()
 
-yaw_ref = hub.motion.yaw_pitch_roll()[0]
+        # ================================================
+        # Referência inicial do giroscópio
+        # ================================================
 
-print("Yaw inicial:", yaw_ref)
+        yaw_ref = hub.motion.yaw_pitch_roll()[0]
 
-print("Modo de missão baseado em objetivos de navegação")
-print("Tag alvo:", LISTA_DE_TAGS)
+        print("Yaw inicial:", yaw_ref)
 
-for _ in [0]:
-    execute_mission_plan(yaw_ref)
+        print("Modo de missão baseado em objetivos de navegação")
+        print("Tag alvo:", LISTA_DE_TAGS)
 
-stop_motors()
+        for _ in [0]:
+            execute_mission_plan(yaw_ref)
+
+        stop_motors()

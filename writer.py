@@ -92,45 +92,45 @@ def save_changes_safely(filepath, updates):
 
 
 def validate_synchronization(filepaths):
-    """
-    Validates that TAG_ALVO in Openmv450.py equals the first value in LISTA_DE_TAGS inside legacy201.py.
-    Raises ValueError if they are out of sync or cannot be parsed.
-    """
-    tag_alvo = None
-    lista_de_tags = None
-
+    """Validate both SPIKE/OpenMV mission-tag pairs when present."""
+    values = {}
     for filepath in filepaths:
-        vars_found = parse_config_file(filepath)
-        for v in vars_found:
-            if v.name == 'TAG_ALVO':
+        for variable in parse_config_file(filepath):
+            if variable.name in (
+                "TAG_ALVO", "LISTA_DE_TAGS",
+                "TAG_RECENTER", "LISTA_DE_RECENTER",
+            ):
                 try:
-                    tag_alvo = ast.literal_eval(v.value_str)
-                except Exception:
-                    tag_alvo = v.value_str
-            elif v.name == 'LISTA_DE_TAGS':
-                try:
-                    lista_de_tags = ast.literal_eval(v.value_str)
-                except Exception:
-                    lista_de_tags = v.value_str
+                    values[variable.name] = ast.literal_eval(variable.value_str)
+                except (SyntaxError, ValueError) as exc:
+                    raise ValueError(
+                        "Valor inválido para '{}': {}".format(variable.name, exc)
+                    )
 
-    if tag_alvo is None:
-        raise ValueError("Validação falhou: variável 'TAG_ALVO' não encontrada nos arquivos.")
-    if lista_de_tags is None:
-        raise ValueError("Validação falhou: variável 'LISTA_DE_TAGS' não encontrada nos arquivos.")
-
-    if not isinstance(lista_de_tags, list):
-        raise ValueError("Validação falhou: variável 'LISTA_DE_TAGS' deve ser uma lista.")
-    if not lista_de_tags:
-        raise ValueError("Validação falhou: variável 'LISTA_DE_TAGS' não pode estar vazia.")
-
-    first_tag = lista_de_tags[0]
-    is_sync = tag_alvo == first_tag
-
-    if not is_sync:
-        raise ValueError(
-            f"Arquivos dessincronizados.\n"
-            f"TAG_ALVO ({tag_alvo}) difere do valor em LISTA_DE_TAGS[0] ({first_tag})."
-        )
+    pairs = (
+        ("TAG_ALVO", "LISTA_DE_TAGS"),
+        ("TAG_RECENTER", "LISTA_DE_RECENTER"),
+    )
+    for openmv_name, spike_name in pairs:
+        if openmv_name not in values or spike_name not in values:
+            raise ValueError(
+                "Validação falhou: variáveis '{}' e '{}' devem estar presentes.".format(
+                    openmv_name, spike_name
+                )
+            )
+        spike_list = values[spike_name]
+        if not isinstance(spike_list, list) or not spike_list:
+            raise ValueError(
+                "Validação falhou: '{}' deve ser uma lista não vazia.".format(
+                    spike_name
+                )
+            )
+        if values[openmv_name] != spike_list[0]:
+            raise ValueError(
+                "Arquivos dessincronizados: {} ({}) difere de {}[0] ({}).".format(
+                    openmv_name, values[openmv_name], spike_name, spike_list[0]
+                )
+            )
 
 
 def prepare_file(filepath, updates):
@@ -201,9 +201,6 @@ def save_changes_transactionally(file_updates):
 
         validate_prepared_files(list(prepared.values()))
 
-        tag_alvo = None
-        lista_de_tags = None
-
         validation_paths = list(prepared.keys())
         for original_path in list(prepared.keys()):
             base_dir = os.path.dirname(original_path)
@@ -212,30 +209,45 @@ def save_changes_transactionally(file_updates):
                 if os.path.isfile(sibling) and sibling not in validation_paths:
                     validation_paths.append(sibling)
 
+        # A validação ocorre sobre o conjunto final (arquivos preparados +
+        # arquivos irmãos não modificados), antes de substituir qualquer original.
+        staged_values = {}
         for validation_path in validation_paths:
-            for variable in parse_config_file(validation_path):
-                if variable.name == 'TAG_ALVO':
-                    tag_alvo = ast.literal_eval(variable.value_str)
-                elif variable.name == 'LISTA_DE_TAGS':
-                    lista_de_tags = ast.literal_eval(variable.value_str)
+            source_path = prepared.get(validation_path, validation_path)
+            for variable in parse_config_file(source_path):
+                if variable.name in (
+                    "TAG_ALVO", "LISTA_DE_TAGS",
+                    "TAG_RECENTER", "LISTA_DE_RECENTER",
+                ):
+                    staged_values[variable.name] = ast.literal_eval(variable.value_str)
 
-        for prepared_path in prepared.values():
-            for variable in parse_config_file(prepared_path):
-                if variable.name == 'TAG_ALVO':
-                    tag_alvo = ast.literal_eval(variable.value_str)
-                elif variable.name == 'LISTA_DE_TAGS':
-                    lista_de_tags = ast.literal_eval(variable.value_str)
-
-        if tag_alvo is not None and lista_de_tags is not None:
-            if not isinstance(lista_de_tags, list) or not lista_de_tags:
-                raise ValueError(
-                    "Validação falhou: LISTA_DE_TAGS deve ser uma lista não vazia."
-                )
-            if tag_alvo != lista_de_tags[0]:
-                raise ValueError(
-                    "Arquivos dessincronizados: TAG_ALVO ({}) difere de "
-                    "LISTA_DE_TAGS[0] ({}).".format(tag_alvo, lista_de_tags[0])
-                )
+        required = ("TAG_ALVO", "LISTA_DE_TAGS", "TAG_RECENTER", "LISTA_DE_RECENTER")
+        if all(name in staged_values for name in required):
+            # Reutiliza a mesma regra aplicada na validação explícita.
+            for openmv_name, spike_name in (
+                ("TAG_ALVO", "LISTA_DE_TAGS"),
+                ("TAG_RECENTER", "LISTA_DE_RECENTER"),
+            ):
+                spike_list = staged_values[spike_name]
+                if not isinstance(spike_list, list) or not spike_list:
+                    raise ValueError(
+                        "Validação falhou: '{}' deve ser uma lista não vazia.".format(
+                            spike_name
+                        )
+                    )
+                if staged_values[openmv_name] != spike_list[0]:
+                    raise ValueError(
+                        "Arquivos dessincronizados: {} ({}) difere de {}[0] ({}).".format(
+                            openmv_name, staged_values[openmv_name],
+                            spike_name, spike_list[0]
+                        )
+                    )
+        else:
+            missing = [name for name in required if name not in staged_values]
+            raise ValueError(
+                "Não foi possível validar a sincronização dos firmwares. "
+                "Variáveis ausentes: {}".format(", ".join(missing))
+            )
 
         for filepath, prepared_path in list(prepared.items()):
             fd, backup_path = tempfile.mkstemp(

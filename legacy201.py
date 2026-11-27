@@ -34,6 +34,7 @@ LISTA_DE_TAGS = [3]
 # Selecionar a AprilTag que representa o destino principal da primeira etapa.
 
 LISTA_DE_RECENTER = [5]
+# @sync: TAG_RECENTER
 # @label: Tag alvo (Sub-missão 2)
 # @group: Missão Pedagógica
 # @type: choice
@@ -296,7 +297,7 @@ def set_openmv_mode(mode_idx):
 
         # 1. Envio do comando de selecao de modo via LPF2
         openmv.mode(mode_idx)
-        sleep(0.05)
+        sleep(0.10)
 
         # 2. Verificacao de presenca de comunicacao ativa apos o comando
         reading = read_openmv_payload()

@@ -13,7 +13,7 @@ Este projeto integra uma câmera OpenMV H7 Plus, um LEGO SPIKE Prime e um config
 - `legacy201.py`: firmware principal de navegação, executado no LEGO SPIKE Prime Legacy.
 - `Openmv450.py`: firmware de detecção de AprilTags, processamento dos dados e transmissão LPF2, executado na OpenMV H7 Plus.
 - `LPF2.py`: implementação independente do protocolo LPF2, incluindo transmissão de dados e interpretação de comandos recebidos do hub.
-- `communication_test(1).txt`: programa auxiliar de validação da comunicação LPF2 no ambiente LEGO SPIKE Prime Legacy. Recebe os dados pela porta B, identifica os IDs das tags, apresenta os números na matriz de LEDs e emite sinais sonoros correspondentes. Não executa a missão de navegação nem controla os motores.
+- `communication_test.txt`: programa auxiliar de validação da comunicação LPF2 no ambiente LEGO SPIKE Prime Legacy. Recebe os dados pela porta B, identifica os IDs das tags, apresenta os números na matriz de LEDs e emite sinais sonoros correspondentes. Não executa a missão de navegação nem controla os motores.
 
 ## Ambientes de execução e versões
 

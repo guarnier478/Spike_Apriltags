@@ -76,7 +76,7 @@ def initialize_lpf2():
         if lpf2 is None:
             lpf2 = LPF2.LPF2(
                 3, 'P4', 'P5', modes,
-                LPF2.SPIKE_Ultrasonic, timer=4, freq=5
+                LPF2.SPIKE_Ultrasonic, timer=4, freq=20
             )
         lpf2.initialize()
         print("LPF2 inicializado com 3 modos.")
@@ -250,7 +250,7 @@ while True:
             print("Falha no envio LPF2:", exc)
             initialize_lpf2()
 
-        time.sleep_ms(100)
+        time.sleep_ms(15)
 
     except Exception as e:
         print("Erro no loop:", e)

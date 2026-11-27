@@ -397,7 +397,7 @@ class ExperimentConfigurator(QMainWindow):
                 pw = ParameterWidget(v)
                 pw.focused.connect(self.display_documentation)
                 
-                if v.name == 'TAG_ALVO':
+                if v.name in ('TAG_ALVO', 'TAG_RECENTER'):
                     pw.hide()
                     
                 group_page_layout.addWidget(pw)
